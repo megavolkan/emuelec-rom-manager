@@ -8,15 +8,43 @@ import sys
 import platform
 import psutil
 
-# EmuELEC sistemlerini tanımak için kullanılan klasör isimleri
+# EmuELEC/ArkOS/EmulationStation sistemlerini tanımak için kullanılan klasör isimleri
 EMUELEC_SYSTEM_DIRS = {
-    "atari2600", "atari7800", "atarist", "c64", "dreamcast",
-    "fba", "fds", "gamegear", "gb", "gba", "gbc", "genesis",
-    "mame", "mastersystem", "megadrive", "n64", "nds", "neogeo",
-    "nes", "ngp", "ngpc", "pce", "pcengine", "psp", "psx",
-    "saturn", "scummvm", "sega32x", "segacd", "snes", "supergrafx",
-    "tg16", "vectrex", "virtualboy", "wonderswan", "wonderswancolor",
-    "x68000", "zxspectrum"
+    # Atari
+    "atari2600", "atari5200", "atari7800", "atari800", "atarist", "atarlynx", "lynx",
+    # Nintendo
+    "nes", "famicom", "fds", "snes", "sfc", "snes-hacks", "snesmsu1", "sufami", "sgb",
+    "n64", "n64dd", "nds", "gb", "gba", "gbc",
+    "virtualboy", "pokemonmini", "pico",
+    # Sega
+    "genesis", "megadrive", "segacd", "sega32x", "saturn", "dreamcast",
+    "mastersystem", "gamegear", "sg-1000", "naomi", "atomiswave",
+    # Sony
+    "psx", "psp", "pspminis",
+    # NEC
+    "pcengine", "pce", "pcenginecd", "turbografx", "turbografxcd", "tg16", "pcfx",
+    # SNK
+    "neogeo", "neogeocd", "ngp", "ngpc",
+    # Arcade
+    "mame", "mame2003", "fba", "cps1", "cps2", "cps3", "arcade", "alg", "daphne",
+    # Commodore
+    "c64", "c16", "c128", "amiga",
+    # Diger
+    "scummvm", "dos", "x68000", "pc98", "x1",
+    "zxspectrum", "zx81", "msx", "msx2",
+    "supergrafx", "vectrex", "3do", "coleco", "intellivision",
+    "odyssey2", "channelf", "bbcmicro", "ti99", "supervision",
+    "wonderswan", "wswan", "wonderswancolor", "wswanc",
+    "scv", "vmac", "vmu", "vircon32", "uzebox", "lowresnx",
+    "cavestory", "doom", "openbor", "easyrpg", "solarus",
+    "ports", "j2me", "pico8", "puzzlescript", "tic80",
+    "msumd", "wolf",
+}
+
+# Sistem klasörü olmayan (ROM içermeyen) klasörler
+NON_SYSTEM_DIRS = {
+    "backup", "bgmusic", "bios", "launchimages", "themes",
+    "tools", "videos", "images", "media", "piece",
 }
 
 MIN_SYSTEM_MATCH = 2
@@ -122,6 +150,10 @@ def check_emuelec_structure(mountpoint):
     found_systems = []
     for entry in entries:
         entry_lower = entry.lower()
+        # Bilinen sistem olmayan klasörleri atla
+        if entry_lower in NON_SYSTEM_DIRS:
+            continue
+        # Bilinen sistem listesinde varsa ekle
         if entry_lower in EMUELEC_SYSTEM_DIRS:
             full_path = os.path.join(mountpoint, entry)
             if os.path.isdir(full_path):
@@ -138,7 +170,8 @@ def check_emuelec_structure(mountpoint):
 
 def get_system_roms(games_path, system_name):
     """
-    Belirtilen sistem klasöründeki ROM dosyalarını listeler.
+    Belirtilen sistem klasöründeki ROM dosyalarını recursive olarak listeler.
+    Alt klasörler de taranr, media ve sistem klasörleri hariç tutulur.
     macOS gizli dosyaları (._*, .DS_Store) ve gamelist.xml hariç tutulur.
     """
     system_path = os.path.join(games_path, system_name)
@@ -146,17 +179,30 @@ def get_system_roms(games_path, system_name):
     if not os.path.isdir(system_path):
         return []
 
+    # Taranmayacak klasörler (media + sistem klasörleri)
+    SKIP_DIRS = {
+        "images", "videos", "screenshots", "thumbnails",
+        "marquees", "wheels", "fanart", "boxart", "media",
+    }
+
     roms = []
     try:
-        for entry in os.listdir(system_path):
-            if not _is_rom_file(entry):
-                continue
-            full_path = os.path.join(system_path, entry)
-            if os.path.isfile(full_path):
+        for root, dirs, files in os.walk(system_path):
+            # Media klasörlerini walk'tan çıkar
+            dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS]
+
+            for entry in files:
+                if not _is_rom_file(entry):
+                    continue
+                full_path = os.path.join(root, entry)
+                try:
+                    size = os.path.getsize(full_path)
+                except OSError:
+                    size = 0
                 roms.append({
                     "name": entry,
                     "path": full_path,
-                    "size": os.path.getsize(full_path),
+                    "size": size,
                     "system": system_name,
                 })
     except (PermissionError, OSError):

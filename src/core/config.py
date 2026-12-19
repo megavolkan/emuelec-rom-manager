@@ -14,11 +14,11 @@ DEFAULTS = {
     "igdb_client_id":     "",
     "igdb_client_secret": "",
     "auto_scrape":        True,
-    "scrape_language":    "tr",
-    "scrape_region":      "wor",
 }
 
 
+# NOT: base64 bir şifreleme DEĞİLDİR, sadece secret'ın dosyada düz okunmasını engeller.
+# Daha güvenli saklama için ileride işletim sisteminin anahtar zinciri (keyring) kullanılabilir.
 def _encode(value: str) -> str:
     return base64.b64encode(value.encode()).decode()
 
@@ -69,7 +69,7 @@ def get(key: str, default=None):
     return load().get(key, default)
 
 
-def set(key: str, value) -> bool:
+def set_value(key: str, value) -> bool:
     config = load()
     config[key] = value
     return save(config)

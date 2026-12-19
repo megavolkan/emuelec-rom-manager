@@ -6,12 +6,16 @@ Bağlı sürücüleri tarar ve EmuELEC yapısını tanır.
 import os
 import sys
 import platform
+import re
+
 import psutil
+
+from src.core.multifile import CONTAINER_EXTENSIONS, all_companions
 
 # EmuELEC/ArkOS/EmulationStation sistemlerini tanımak için kullanılan klasör isimleri
 EMUELEC_SYSTEM_DIRS = {
     # Atari
-    "atari2600", "atari5200", "atari7800", "atari800", "atarist", "atarlynx", "lynx",
+    "atari2600", "atari5200", "atari7800", "atari800", "atarist", "atarilynx", "lynx",
     # Nintendo
     "nes", "famicom", "fds", "snes", "sfc", "snes-hacks", "snesmsu1", "sufami", "sgb",
     "n64", "n64dd", "nds", "gb", "gba", "gbc",
@@ -52,6 +56,15 @@ MIN_SYSTEM_MATCH = 2
 # macOS'un otomatik oluşturduğu gizli dosyalar — ROM listesinde gösterilmez
 IGNORED_FILENAMES = {".ds_store", "thumbs.db", "desktop.ini"}
 
+# ROM olmadığı kesin olan dosya türleri (kayıtlar, save state'ler, resimler, notlar...)
+NON_ROM_EXTENSIONS = {
+    ".srm", ".sav", ".rtc", ".mcr", ".mcd", ".eep", ".sra", ".fla", ".dsv",
+    ".auto", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".mp4", ".mkv", ".avi",
+    ".txt", ".nfo", ".pdf", ".xml", ".json", ".bak", ".tmp", ".part", ".log",
+    ".ldci", ".db",
+}
+_STATE_RE = re.compile(r"\.state\d*$|\.state\.auto$", re.IGNORECASE)
+
 
 def _is_rom_file(filename):
     """
@@ -64,7 +77,10 @@ def _is_rom_file(filename):
         return False
     if filename.lower() in IGNORED_FILENAMES:
         return False
-    if filename.lower() == "gamelist.xml":
+    lower = filename.lower()
+    if os.path.splitext(lower)[1] in NON_ROM_EXTENSIONS:
+        return False
+    if _STATE_RE.search(lower):
         return False
     return True
 
@@ -99,12 +115,34 @@ def _is_external_drive(partition):
     if system == "Darwin":
         return mp.startswith("/Volumes/") and mp != "/Volumes"
     elif system == "Windows":
-        drive_letter = mp[0].upper() if mp else ""
-        return drive_letter not in ("A", "B", "C")
+        return _is_candidate_windows_drive(mp, partition.opts)
     elif system == "Linux":
         return mp.startswith(("/media/", "/mnt/", "/run/media/"))
 
     return False
+
+
+def _is_candidate_windows_drive(mountpoint, opts, system_drive=None):
+    """
+    Windows'ta SD kart olabilecek sürücüleri seçer.
+    - Sistem sürücüsü (genelde C:) hariç
+    - CD/DVD ve ağ sürücüleri hariç (ağ sürücüsünde tarama dakikalarca asılı kalabilir)
+    - Çıkarılabilir sürücüler kabul edilir; bazı USB kart okuyucular "fixed" görünür,
+      onlar da kabul edilir. Gerçek seçimi zaten EmuELEC klasör yapısı kontrolü yapar.
+    """
+    if not mountpoint:
+        return False
+    if system_drive is None:
+        system_drive = os.environ.get("SystemDrive", "C:")
+    letter = mountpoint[:2].upper()
+    if letter == system_drive.upper()[:2]:
+        return False
+    if letter in ("A:", "B:"):
+        return False
+    flags = {o.strip().lower() for o in (opts or "").split(",")}
+    if "cdrom" in flags or "remote" in flags:
+        return False
+    return True
 
 
 def _get_drive_label(mountpoint):
@@ -157,13 +195,15 @@ def check_emuelec_structure(mountpoint):
         if entry_lower in EMUELEC_SYSTEM_DIRS:
             full_path = os.path.join(mountpoint, entry)
             if os.path.isdir(full_path):
-                found_systems.append(entry_lower)
+                # Klasörün gerçek adı saklanır (SNES gibi büyük harfli adlar
+                # büyük/küçük harf duyarlı dosya sistemlerinde de bulunabilsin).
+                found_systems.append(entry)
 
     is_emuelec = len(found_systems) >= MIN_SYSTEM_MATCH
 
     return {
         "is_emuelec": is_emuelec,
-        "systems": sorted(found_systems),
+        "systems": sorted(found_systems, key=str.lower),
         "games_path": mountpoint if is_emuelec else None,
     }
 
@@ -171,7 +211,7 @@ def check_emuelec_structure(mountpoint):
 def get_system_roms(games_path, system_name):
     """
     Belirtilen sistem klasöründeki ROM dosyalarını recursive olarak listeler.
-    Alt klasörler de taranr, media ve sistem klasörleri hariç tutulur.
+    Alt klasörler de taranır, media ve sistem klasörleri hariç tutulur.
     macOS gizli dosyaları (._*, .DS_Store) ve gamelist.xml hariç tutulur.
     """
     system_path = os.path.join(games_path, system_name)
@@ -179,34 +219,54 @@ def get_system_roms(games_path, system_name):
     if not os.path.isdir(system_path):
         return []
 
-    # Taranmayacak klasörler (media + sistem klasörleri)
+    # Taranmayacak klasörler (media + kayıt klasörleri)
     SKIP_DIRS = {
         "images", "videos", "screenshots", "thumbnails",
         "marquees", "wheels", "fanart", "boxart", "media",
+        "manuals", "downloaded_images", "saves", "states",
     }
 
-    roms = []
+    candidates = []
     try:
         for root, dirs, files in os.walk(system_path):
             # Media klasörlerini walk'tan çıkar
             dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS]
 
             for entry in files:
-                if not _is_rom_file(entry):
-                    continue
-                full_path = os.path.join(root, entry)
-                try:
-                    size = os.path.getsize(full_path)
-                except OSError:
-                    size = 0
-                roms.append({
-                    "name": entry,
-                    "path": full_path,
-                    "size": size,
-                    "system": system_name,
-                })
+                if _is_rom_file(entry):
+                    candidates.append(os.path.join(root, entry))
     except (PermissionError, OSError):
         pass
+
+    # .m3u/.cue/.gdi dosyalarının bağlı dosyalarını bul; onlar ayrı satır olarak gösterilmez
+    candidate_set = {os.path.normcase(os.path.normpath(p)) for p in candidates}
+    companions_of = {}
+    hidden = set()
+    for path in candidates:
+        if os.path.splitext(path)[1].lower() in CONTAINER_EXTENSIONS:
+            comps = [c for c in all_companions(path)
+                     if os.path.normcase(c) in candidate_set]
+            companions_of[path] = comps
+            hidden.update(os.path.normcase(c) for c in comps)
+
+    roms = []
+    for path in candidates:
+        if os.path.normcase(os.path.normpath(path)) in hidden:
+            continue
+        companions = companions_of.get(path, [])
+        size = 0
+        for p in [path] + companions:
+            try:
+                size += os.path.getsize(p)
+            except OSError:
+                pass
+        roms.append({
+            "name": os.path.basename(path),
+            "path": path,
+            "size": size,
+            "system": system_name,
+            "companions": companions,
+        })
 
     return sorted(roms, key=lambda r: r["name"].lower())
 

@@ -43,3 +43,6 @@ Thumbs.db
 
 # App config (contains credentials)
 config.json
+
+# Test
+.pytest_cache/

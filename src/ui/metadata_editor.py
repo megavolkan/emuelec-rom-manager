@@ -8,7 +8,7 @@ from datetime import datetime
 import customtkinter as ctk
 from tkinter import messagebox
 
-from src.core.gamelist import get_game_metadata, write_game_entry
+from src.core.gamelist import get_game_metadata, write_game_entry, GamelistError
 
 
 class MetadataEditor(ctk.CTkToplevel):
@@ -93,7 +93,12 @@ class MetadataEditor(ctk.CTkToplevel):
 
     def _load_existing(self):
         """Mevcut gamelist.xml verisini yükler."""
-        meta = get_game_metadata(self._system_path, self._rom["name"])
+        try:
+            meta = get_game_metadata(self._system_path, self._rom["path"])
+        except GamelistError as e:
+            messagebox.showerror("gamelist.xml okunamadı", str(e), parent=self)
+            self.after(0, self.destroy)
+            return
         if not meta:
             return
 
@@ -123,18 +128,20 @@ class MetadataEditor(ctk.CTkToplevel):
                 value = _display_date_to_emuelec(value)
             metadata[key] = value
 
-        ok = write_game_entry(
-            self._system_path,
-            self._rom["name"],
-            metadata,
-        )
+        try:
+            write_game_entry(
+                self._system_path,
+                self._rom["path"],
+                metadata,
+                clear_empty=True,
+            )
+        except GamelistError as e:
+            messagebox.showerror("Hata", f"Metadata kaydedilemedi.\n\n{e}", parent=self)
+            return
 
-        if ok:
-            if self._on_save:
-                self._on_save()
-            self.destroy()
-        else:
-            messagebox.showerror("Hata", "Metadata kaydedilemedi.")
+        if self._on_save:
+            self._on_save()
+        self.destroy()
 
 
 def _emuelec_date_to_display(date_str: str) -> str:

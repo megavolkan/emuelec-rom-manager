@@ -3,6 +3,7 @@ main_window.py
 Ana uygulama penceresi — Aşama 3
 """
 
+import logging
 import os
 import subprocess
 import threading
@@ -16,12 +17,15 @@ from src.core.drive_detector import (
     format_size,
 )
 from src.core.rom_manager import add_roms, delete_games, build_file_dialog_filter
-from src.core.gamelist import write_game_entry, get_game_metadata
+from src.core.gamelist import write_game_entry, read_gamelist, GamelistError
 from src.core.scraper import IGDBScraper, ScraperError
 from src.core import config
 from src.ui.toast import ToastManager
+from src.ui.wheel import wheel_units
 from src.ui.dialogs import OverwriteDialog
 from src.ui.settings_window import SettingsWindow
+
+log = logging.getLogger(__name__)
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -41,6 +45,13 @@ SYSTEM_LABELS = {
     "wonderswan": "WonderSwan", "wonderswancolor": "WonderSwan Color",
     "x68000": "X68000", "zxspectrum": "ZX Spectrum",
 }
+
+
+
+def system_label(system_name: str) -> str:
+    """Klasör adından görünen ad (SNES, snes, Snes → "SNES")."""
+    return SYSTEM_LABELS.get(system_name.lower(), system_name.upper())
+
 
 IS_MAC = platform.system() == "Darwin"
 ROW_HEIGHT = 36
@@ -72,7 +83,8 @@ class VirtualListbox(ctk.CTkFrame):
         self._on_context_menu = None   # (roms, x_root, y_root) -> None
         self._has_metadata = set()
 
-        self._canvas = Canvas(self, bg=COLOR_BG, bd=0, highlightthickness=0, relief="flat")
+        self._canvas = Canvas(self, bg=COLOR_BG, bd=0, highlightthickness=0, relief="flat",
+                             yscrollincrement=ROW_HEIGHT)  # 1 "unit" = 1 satır
         self._canvas.grid(row=0, column=0, sticky="nsew")
 
         self._scrollbar = ctk.CTkScrollbar(self, command=self._yview_and_redraw)
@@ -80,7 +92,10 @@ class VirtualListbox(ctk.CTkFrame):
         self._canvas.configure(yscrollcommand=self._scrollbar.set)
 
         self._canvas.bind("<Configure>", self._on_resize)
+        # Fare tekerleği: macOS/Windows <MouseWheel>, Linux (X11) Button-4/5
         self._canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self._canvas.bind("<Button-4>", self._on_mousewheel)
+        self._canvas.bind("<Button-5>", self._on_mousewheel)
         self._canvas.bind("<Button-1>", self._on_click)
         self._canvas.bind("<Button-2>", self._on_right_click)   # macOS sağ tık
         self._canvas.bind("<Button-3>", self._on_right_click)   # Windows/Linux sağ tık
@@ -89,10 +104,6 @@ class VirtualListbox(ctk.CTkFrame):
 
     def _yview_and_redraw(self, *args):
         self._canvas.yview(*args)
-        self._redraw()
-
-    def scroll(self, delta):
-        self._canvas.yview_scroll(int(-delta), "units")
         self._redraw()
 
     def set_items(self, items):
@@ -105,6 +116,23 @@ class VirtualListbox(ctk.CTkFrame):
         self._redraw()
         if self._on_selection_change:
             self._on_selection_change([])
+
+    def get_view_state(self):
+        """Kaydırma konumu ve seçili ROM yolları (liste yenilenince geri yüklemek için)."""
+        return {
+            "yview": self._canvas.yview()[0],
+            "selected_paths": [r["path"] for r in self.get_selected_items()],
+        }
+
+    def restore_view_state(self, state):
+        paths = set(state.get("selected_paths", []))
+        self._selected = {i for i, r in enumerate(self._items) if r["path"] in paths}
+        self._canvas.update_idletasks()
+        self._redraw()  # scrollregion önce ayarlanmalı
+        self._canvas.yview_moveto(state.get("yview", 0))
+        self._redraw()
+        if self._on_selection_change:
+            self._on_selection_change(self.get_selected_items())
 
     def set_metadata_indices(self, indices: set):
         self._has_metadata = indices
@@ -155,11 +183,11 @@ class VirtualListbox(ctk.CTkFrame):
             return False
 
     def _on_mousewheel(self, event):
-        if IS_MAC:
-            self._canvas.yview_scroll(int(-event.delta), "units")
-        else:
-            self._canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
-        self._redraw()
+        units = wheel_units(event)
+        if units:
+            self._canvas.yview_scroll(units, "units")
+            self._redraw()
+        return "break"   # olayın 'all' bağlamalarına (CTkScrollableFrame) gitmesini engelle
 
     def _on_click(self, event):
         if not self._items:
@@ -287,41 +315,19 @@ class MainWindow(ctk.CTk):
         self._loading_system = None
         self._selected_roms = []
         self._gamelist_cache = {}
+        self._pending_view_state = None
 
         self._build_ui()
-        self._setup_global_scroll()
         self.toast = ToastManager(self)
         self._scan_drives()
 
-    # ─── GLOBAL SCROLL ───────────────────────────────────────────────────────
-
-    def _setup_global_scroll(self):
-        self.tk.createcommand("_global_scroll_handler", self._handle_tk_scroll)
-        self.tk.eval("""
-            bind all <MouseWheel> {
-                _global_scroll_handler %D %X %Y
-            }
-        """)
-
-    def _handle_tk_scroll(self, delta, x_root, y_root):
-        delta = int(delta)
-        x_root = int(x_root)
-        y_root = int(y_root)
-
-        if hasattr(self, "rom_list") and self.rom_list.is_under_cursor(x_root, y_root):
-            self.rom_list.scroll(delta)
-            return
-
-        if hasattr(self, "_systems_canvas") and self._systems_canvas:
-            try:
-                x = self._systems_canvas.winfo_rootx()
-                y = self._systems_canvas.winfo_rooty()
-                w = self._systems_canvas.winfo_width()
-                h = self._systems_canvas.winfo_height()
-                if x <= x_root <= x + w and y <= y_root <= y + h:
-                    self._systems_canvas.yview_scroll(int(-delta / 20), "units")
-            except Exception:
-                pass
+    def report_callback_exception(self, exc, val, tb):
+        """Arayüz callback'lerindeki yakalanmamış hataları loglar ve kullanıcıya gösterir."""
+        log.error("Arayüz hatası", exc_info=(exc, val, tb))
+        try:
+            self.toast.error(f"Beklenmeyen hata: {val}")
+        except Exception:
+            pass
 
     # ─── UI BUILDER ──────────────────────────────────────────────────────────
 
@@ -392,14 +398,7 @@ class MainWindow(ctk.CTk):
         self.systems_scroll.grid(row=1, column=0, sticky="nsew")
         self.systems_scroll.grid_columnconfigure(0, weight=1)
         self.system_buttons = {}
-        self._systems_canvas = None
-        self.after(200, self._find_systems_canvas)
-
-    def _find_systems_canvas(self):
-        for child in self.systems_scroll.winfo_children():
-            if child.winfo_class() == "Canvas":
-                self._systems_canvas = child
-                return
+        # Sistem listesinin kaydırması CTkScrollableFrame'in kendi tekerlek desteğiyle yapılır.
 
     def _build_right_panel(self):
         self.right_panel = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
@@ -567,7 +566,7 @@ class MainWindow(ctk.CTk):
         )
         MetadataEditor(
             self, rom, system_path,
-            on_save=lambda: self._on_system_selected(self.current_system)
+            on_save=self._reload_current_system
         )
 
     # ─── SETTINGS ────────────────────────────────────────────────────────────
@@ -640,7 +639,23 @@ class MainWindow(ctk.CTk):
         self._update_toolbar()
         self._set_status(f"Cihaz: {self.current_drive.get('label', 'SD Kart')} — {self.current_drive['mountpoint']}")
 
-    def _on_system_selected(self, system_name):
+    def _reload_current_system(self):
+        """
+        İşlem sonrası listeyi yeniler; arama, seçim ve kaydırma konumu korunur.
+        """
+        if not self.current_system:
+            return
+        self._on_system_selected(self.current_system, keep_state=True)
+
+    def _on_system_selected(self, system_name, keep_state=False):
+        if keep_state and system_name == self.current_system:
+            self._pending_view_state = {
+                "search": self.search_var.get(),
+                **self.rom_list.get_view_state(),
+            }
+        else:
+            self._pending_view_state = None
+
         for name, btn in self.system_buttons.items():
             btn.configure(fg_color=("gray70", "gray35") if name == system_name else "transparent")
 
@@ -649,14 +664,15 @@ class MainWindow(ctk.CTk):
         self.all_roms = []
         self.filtered_roms = []
         self._selected_roms = []
-        self.search_var.set("")
+        if self._pending_view_state is None:
+            self.search_var.set("")
 
         self.rom_list.clear()
-        self.rom_list.show_message(f"{SYSTEM_LABELS.get(system_name, system_name.upper())} yükleniyor...")
+        self.rom_list.show_message(f"{system_label(system_name)} yükleniyor...")
         self._show_progress()
         self.rom_count_label.configure(text="")
         self._update_toolbar()
-        self._set_status(f"Yükleniyor: {SYSTEM_LABELS.get(system_name, system_name.upper())}...")
+        self._set_status(f"Yükleniyor: {system_label(system_name)}...")
 
         games_path = self.current_drive["emuelec"]["games_path"]
         threading.Thread(
@@ -666,13 +682,17 @@ class MainWindow(ctk.CTk):
         ).start()
 
     def _load_roms_thread(self, system_name, games_path):
-        from src.core.gamelist import read_gamelist
         roms = get_system_roms(games_path, system_name)
         system_path = os.path.join(games_path, system_name)
-        gamelist = read_gamelist(system_path)
-        self.after(0, lambda: self._on_roms_loaded(system_name, roms, gamelist))
+        gamelist_error = None
+        try:
+            gamelist = read_gamelist(system_path)
+        except GamelistError as e:
+            gamelist = None
+            gamelist_error = str(e)
+        self.after(0, lambda: self._on_roms_loaded(system_name, roms, gamelist, gamelist_error))
 
-    def _on_roms_loaded(self, system_name, roms, gamelist):
+    def _on_roms_loaded(self, system_name, roms, gamelist, gamelist_error=None):
         if self._loading_system != system_name:
             return
         self._hide_progress()
@@ -681,15 +701,23 @@ class MainWindow(ctk.CTk):
         system_path = os.path.join(
             self.current_drive["emuelec"]["games_path"], system_name
         )
-        self._gamelist_cache[system_path] = gamelist
+        if gamelist is not None:
+            self._gamelist_cache[system_path] = gamelist
+        else:
+            self._gamelist_cache.pop(system_path, None)
         self._apply_filter()
 
-        system_label = SYSTEM_LABELS.get(system_name, system_name.upper())
-        meta_count = sum(
-            1 for r in roms
-            if os.path.splitext(r["name"])[0].lower() in gamelist
-        )
-        self._set_status(f"{system_label} — {len(roms)} ROM  ·  {meta_count} metadata")
+        if self._pending_view_state is not None:
+            self.rom_list.restore_view_state(self._pending_view_state)
+            self._pending_view_state = None
+
+        label_text = system_label(system_name)
+        if gamelist_error:
+            self._set_status(f"{label_text} — {len(roms)} ROM  ·  gamelist.xml okunamadı")
+            self.toast.error("gamelist.xml bozuk görünüyor. Metadata değişiklikleri bu sistemde yapılmayacak.")
+            return
+        meta_count = sum(1 for r in roms if gamelist.has(r["path"]))
+        self._set_status(f"{label_text} — {len(roms)} ROM  ·  {meta_count} metadata")
 
     def _on_search_changed(self, *args):
         self._apply_filter()
@@ -717,15 +745,16 @@ class MainWindow(ctk.CTk):
 
         file_types = build_file_dialog_filter(self.current_system)
         paths = filedialog.askopenfilenames(
-            title=f"ROM Ekle — {SYSTEM_LABELS.get(self.current_system, self.current_system.upper())}",
+            title=f"ROM Ekle — {system_label(self.current_system)}",
             filetypes=file_types,
         )
         if not paths:
             return
 
+        system_name = self.current_system
         dest = os.path.join(
             self.current_drive["emuelec"]["games_path"],
-            self.current_system
+            system_name
         )
 
         self._set_status(f"{len(paths)} ROM kopyalanıyor...")
@@ -745,15 +774,17 @@ class MainWindow(ctk.CTk):
 
         threading.Thread(
             target=self._add_roms_thread,
-            args=(list(paths), dest, conflict_callback),
+            args=(list(paths), dest, system_name, conflict_callback),
             daemon=True
         ).start()
 
-    def _add_roms_thread(self, paths, dest, conflict_callback):
+    def _add_roms_thread(self, paths, dest, system_name, conflict_callback):
         results = add_roms(paths, dest, conflict_callback=conflict_callback)
-        self.after(0, lambda: self._on_add_complete(results, paths))
+        for f in results["failed"]:
+            log.warning("Kopyalama başarısız: %s — %s", f["file"], f["error"])
+        self.after(0, lambda: self._on_add_complete(results, dest, system_name))
 
-    def _on_add_complete(self, results, original_paths):
+    def _on_add_complete(self, results, dest, system_name):
         self._hide_progress()
         self.add_btn.configure(state="normal")
 
@@ -782,8 +813,7 @@ class MainWindow(ctk.CTk):
         else:
             self.toast.warning(f"{ok} eklendi · {fail} başarısız")
 
-        if self.current_system:
-            self._on_system_selected(self.current_system)
+        self._reload_current_system()
 
         # Otomatik scrape
         if ok > 0 and config.get("auto_scrape", True):
@@ -794,7 +824,8 @@ class MainWindow(ctk.CTk):
                     {"name": f, "path": os.path.join(dest, f)}
                     for f in added_files
                 ]
-                self.after(500, lambda: self._start_scrape(roms_to_scrape, silent=True))
+                self.after(500, lambda: self._start_scrape(
+                    roms_to_scrape, silent=True, system_name=system_name, system_path=dest))
             else:
                 self.toast.info("Otomatik scrape için Ayarlar'dan IGDB bilgilerini girin.")
 
@@ -837,6 +868,8 @@ class MainWindow(ctk.CTk):
 
     def _delete_roms_thread(self, roms, system_path):
         results = delete_games(roms, system_path)
+        for f in results["failed"]:
+            log.warning("Silme sorunu: %s — %s", f["file"], f["error"])
         self.after(0, lambda: self._on_delete_complete(results))
 
     def _on_delete_complete(self, results):
@@ -857,8 +890,7 @@ class MainWindow(ctk.CTk):
         else:
             self.toast.warning(f"{ok} silindi · {fail} silinemedi")
 
-        if self.current_system:
-            self._on_system_selected(self.current_system)
+        self._reload_current_system()
 
     # ─── SCRAPE ──────────────────────────────────────────────────────────────
 
@@ -874,26 +906,33 @@ class MainWindow(ctk.CTk):
 
         self._start_scrape(self._selected_roms)
 
-    def _start_scrape(self, roms: list, silent: bool = False):
+    def _start_scrape(self, roms: list, silent: bool = False,
+                      system_name: str = None, system_path: str = None):
         if not roms:
             return
 
+        # Sistem işlem başlarken sabitlenir; kullanıcı başka sisteme geçse bile
+        # metadata doğru sistemin gamelist.xml'ine yazılır.
+        if system_name is None:
+            system_name = self.current_system
+        if system_path is None:
+            system_path = os.path.join(
+                self.current_drive["emuelec"]["games_path"],
+                system_name
+            )
+
         cfg = config.load()
-        system_path = os.path.join(
-            self.current_drive["emuelec"]["games_path"],
-            self.current_system
-        )
 
         self._set_status(f"{len(roms)} ROM için metadata çekiliyor...")
         self._show_progress()
 
         threading.Thread(
             target=self._scrape_thread,
-            args=(roms, system_path, cfg, silent),
+            args=(roms, system_path, system_name, cfg, silent),
             daemon=True
         ).start()
 
-    def _scrape_thread(self, roms, system_path, cfg, silent):
+    def _scrape_thread(self, roms, system_path, system_name, cfg, silent):
         scraper = IGDBScraper(
             client_id=cfg["igdb_client_id"],
             client_secret=cfg["igdb_client_secret"],
@@ -906,7 +945,7 @@ class MainWindow(ctk.CTk):
             filename = rom["name"]
 
             try:
-                result = scraper.scrape_rom(rom_path, self.current_system)
+                result = scraper.scrape_rom(rom_path, system_name)
                 metadata = result.to_gamelist_dict()
 
                 # Kapak resmini indir
@@ -919,9 +958,11 @@ class MainWindow(ctk.CTk):
                     if scraper.download_image(cover_id, img_dest):
                         image_rel_path = f"./images/{img_filename}"
 
-                write_game_entry(system_path, filename, metadata, image_rel_path)
+                write_game_entry(system_path, rom_path, metadata, image_rel_path)
                 results["success"].append(filename)
 
+            except GamelistError as e:
+                results["failed"].append({"file": filename, "error": str(e)})
             except ScraperError as e:
                 err_str = str(e)
                 if "bulunamadı" in err_str.lower():
@@ -929,8 +970,11 @@ class MainWindow(ctk.CTk):
                 else:
                     results["failed"].append({"file": filename, "error": err_str})
             except Exception as e:
+                log.exception("Scrape sırasında beklenmeyen hata: %s", rom_path)
                 results["failed"].append({"file": filename, "error": str(e)})
 
+        for f in results["failed"]:
+            log.warning("Scrape başarısız: %s — %s", f["file"], f["error"])
         self.after(0, lambda: self._on_scrape_complete(results, silent))
 
     def _on_scrape_complete(self, results, silent):
@@ -956,8 +1000,7 @@ class MainWindow(ctk.CTk):
             if fail > 0:
                 self.toast.error(f"Hata: {results['failed'][0]['error']}")
 
-        if self.current_system:
-            self._on_system_selected(self.current_system)
+        self._reload_current_system()
 
     # ─── POPULATE ────────────────────────────────────────────────────────────
 
@@ -967,7 +1010,7 @@ class MainWindow(ctk.CTk):
         self.system_buttons = {}
 
         for i, system in enumerate(systems):
-            label = SYSTEM_LABELS.get(system, system.upper())
+            label = system_label(system)
             btn = ctk.CTkButton(
                 self.systems_scroll, text=label, anchor="w",
                 height=36, corner_radius=6, fg_color="transparent",
@@ -992,8 +1035,8 @@ class MainWindow(ctk.CTk):
             self.rom_count_label.configure(text="")
             return
 
-        system_label = SYSTEM_LABELS.get(self.current_system, self.current_system.upper()) if self.current_system else ""
-        self.rom_count_label.configure(text=f"{system_label} — {len(roms)} ROM")
+        label_text = system_label(self.current_system) if self.current_system else ""
+        self.rom_count_label.configure(text=f"{label_text} — {len(roms)} ROM")
         self.rom_list.set_items(roms)
 
         system_path = os.path.join(
@@ -1005,7 +1048,7 @@ class MainWindow(ctk.CTk):
             gamelist = self._gamelist_cache[system_path]
             meta_indices = {
                 i for i, r in enumerate(roms)
-                if os.path.splitext(r["name"])[0].lower() in gamelist
+                if gamelist.has(r["path"])
             }
             self.rom_list.set_metadata_indices(meta_indices)
 

@@ -1,15 +1,16 @@
 # EmuELEC ROM Manager
 
-macOS, Windows ve Linux üzerinde çalışan, EmuELEC tabanlı retro oyun cihazları için ROM yönetim uygulaması.
+macOS, Windows ve Linux üzerinde çalışan, EmuELEC / ArkOS tabanlı retro oyun cihazlarının (R36S, G90 vb.) TF/SD kartlarındaki ROM'ları yöneten masaüstü uygulaması.
 
 ## Özellikler
 
-- 🔍 SD kart otomatik tespiti (EmuELEC yapısı tanıma)
+- 🔍 SD kart otomatik tespiti (EmuELEC klasör yapısı tanıma)
 - 🎮 Sistem bazlı ROM listeleme (SNES, NES, GBA, PSX...)
-- ➕ ROM ekleme & ➖ silme (toplu işlem desteği)
+- 💿 Çok dosyalı oyunlar (.m3u / .cue / .gdi) tek oyun olarak gösterilir, bağlı dosyalarıyla birlikte kopyalanır ve silinir
+- ➕ ROM ekleme & ➖ silme (toplu işlem, çakışma yönetimi, yarıda kalırsa eski dosyayı koruyan güvenli kopyalama)
 - 🔎 ROM arama ve filtreleme
-- 🖼️ Metadata & kapak resmi yönetimi (ScreenScraper entegrasyonu)
-- 💾 Çoklu cihaz profili (R36S, G90 vb.)
+- 🖼️ Metadata & kapak resmi (IGDB entegrasyonu), elle metadata düzenleme
+- 🛡️ gamelist.xml güvenliği: bozuk dosyanın üzerine yazılmaz, her yazımdan önce `.bak` yedeği alınır
 
 ## Kurulum
 
@@ -30,12 +31,27 @@ pip install -r requirements.txt
 python main.py
 ```
 
+### IGDB ayarı
+
+Scrape için [dev.twitch.tv/console](https://dev.twitch.tv/console) adresinden bir uygulama oluşturup Client ID ve Client Secret bilgilerini uygulamadaki ⚙ Ayarlar penceresine girin.
+
+### Testler
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests
+```
+
+### Loglar
+
+Hatalar `~/.emuelec-rom-manager/app.log` dosyasına yazılır.
+
 ## Geliştirme Aşamaları
 
 - [x] Aşama 1 — Temel: Sürücü tespiti, sistem & ROM listesi
-- [ ] Aşama 2 — Yönetim: ROM ekle/sil, toplu işlem, arama
-- [ ] Aşama 3 — Metadata: gamelist.xml, ScreenScraper API
-- [ ] Aşama 4 — Cihaz Profilleri: Çoklu cihaz, ayarlar ekranı
+- [x] Aşama 2 — Yönetim: ROM ekle/sil, toplu işlem, arama
+- [x] Aşama 3 — Metadata: gamelist.xml, IGDB scrape, metadata editörü
+- [ ] Aşama 4 — Cihaz Profilleri: Çoklu cihaz, ayarlar ekranı (ayarlar penceresi var, profiller yok)
 - [ ] Aşama 5 — Dağıtım: PyInstaller ile .app / .exe / binary
 
 ## Lisans
